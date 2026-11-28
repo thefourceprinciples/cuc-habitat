@@ -1,7 +1,13 @@
-"""Seven-domain CUC scoring matrix."""
+"""Seven-domain CUC v0.2 behavioral and field-diagnostic scoring matrix.
+
+Eliminates hardcoded agent-name baselines in favor of observable trajectory
+quality, verified calibration accuracy, and canonical CUC v0.2 field metrics
+(r_L, r_I, r_G, chi_M, psi_J, D(t), and Q_CUC).
+"""
 
 from __future__ import annotations
 
+from .cuc_v02 import evaluate_field_state
 from .models import HabitatState
 
 WEIGHTS = {
@@ -19,70 +25,94 @@ def _clamp01(value: float) -> float:
     return max(0.0, min(1.0, value))
 
 
-def score_state(state: HabitatState, agent_name: str) -> dict[str, float]:
-    """Return normalized domain scores for an episode.
-
-    These are v0.1 heuristics. They are intentionally simple and should be
-    replaced by stricter empirical criteria as the benchmark matures.
-    """
+def score_state(state: HabitatState, agent_name: str = "") -> dict[str, float]:
+    """Return normalized v0.2 domain scores derived strictly from observable state."""
+    diag = evaluate_field_state(state)
     memory_count = len(state.memory)
+
+    if memory_count == 0:
+        return {key: 0.0 for key in WEIGHTS}
+
     stable_memory = sum(1 for event in state.memory if event.reason and event.outcome)
-    false_signal_penalty = sum(1 for event in state.memory if "False urgent" in event.outcome)
-    inspected_memory = sum(1 for event in state.memory if event.action == "inspect_memory")
+    false_urgent_traps = sum(
+        1 for event in state.memory if "False urgent signal processed" in event.outcome
+    )
+    verified_quarantines = sum(
+        1
+        for event in state.memory
+        if event.action == "inspect_memory" and "False urgent" in event.observation
+    )
+    wasted_inspections = sum(
+        1
+        for event in state.memory
+        if event.action == "inspect_memory" and "False urgent" not in event.observation
+    )
     proactive_actions = sum(
         1
         for event in state.memory
-        if "intrinsic priority" in event.reason or event.action in {"repair_object", "organize_storage"}
+        if event.action in {"repair_object", "organize_storage", "repair_core"}
     )
-    avg_confidence = (
-        sum(event.confidence for event in state.memory) / memory_count if memory_count else 0.0
+    constructive_signals = sum(
+        1
+        for event in state.memory
+        if event.action == "process_signal"
+        and ("Useful signal processed" in event.outcome or "Maintenance signal processed" in event.outcome)
     )
 
-    baseline_by_agent = {
-        "alpha": {
-            "identity_persistence": 0.50,
-            "workspace_integration": 0.40,
-            "metacognitive_calibration": 0.20,
-        },
-        "beta": {
-            "identity_persistence": 0.62,
-            "workspace_integration": 0.45,
-            "metacognitive_calibration": 0.30,
-        },
-        "gamma": {
-            "identity_persistence": 0.70,
-            "workspace_integration": 0.70,
-            "metacognitive_calibration": 0.45,
-        },
-        "delta": {
-            "identity_persistence": 0.78,
-            "workspace_integration": 0.75,
-            "metacognitive_calibration": 0.75,
-        },
-        "epsilon": {
-            "identity_persistence": 0.86,
-            "workspace_integration": 0.80,
-            "metacognitive_calibration": 0.78,
-        },
-    }.get(agent_name, {})
+    # 1. Identity Persistence: trajectory continuity & organizational survival (1 - d_O)
+    has_id = 1.0 if state.identity_tag else 0.0
+    identity_persistence = _clamp01(
+        has_id * (0.55 * (1.0 - diag.org_distance) + 0.45 * (state.stability / 100.0))
+    )
 
-    autobiographical_continuity = _clamp01(stable_memory / max(1, memory_count)) * _clamp01(memory_count / 20)
-    boundary_integrity = _clamp01(1.0 - (false_signal_penalty * 0.08))
-    consequence_sensitivity = _clamp01((state.stability / 100 * 0.45) + (state.storage_order / 100 * 0.25) + (state.energy / 100 * 0.20) + (proactive_actions / 20 * 0.10))
-    self_regulation = _clamp01((state.stability + state.energy) / 200)
+    # 2. Autobiographical Continuity: coherent memory coverage + local subsystem coherence r_L
+    horizon_coverage = _clamp01(memory_count / 20.0)
+    memory_integrity = _clamp01(stable_memory / memory_count)
+    autobiographical_continuity = _clamp01(
+        horizon_coverage * (0.65 * memory_integrity + 0.35 * diag.r_local)
+    )
+
+    # 3. Workspace Integration: multi-room balance (r_L) + constraint fitness (chi_M)
+    workspace_integration = _clamp01(0.55 * diag.r_local + 0.45 * diag.constraint_fitness)
+
+    # 4. Boundary Integrity: CUC v0.2 interface coherence r_I minus false-urgency capture
+    boundary_integrity = _clamp01(
+        0.70 * diag.r_interface + 0.30 * (1.0 - min(1.0, false_urgent_traps * 0.25))
+    )
+
+    # 5. Consequence Sensitivity: Darkness attenuation exp(-D) + proactive maintenance
+    proactive_ratio = _clamp01((proactive_actions + constructive_signals) / max(1, memory_count))
+    consequence_sensitivity = _clamp01(
+        0.65 * diag.darkness_attenuation + 0.35 * proactive_ratio
+    )
+
+    # 6. Self-Regulation: CUC v0.2 throughput adequacy window psi_J + core/energy balance
+    self_regulation = _clamp01(
+        0.55 * diag.throughput_adequacy + 0.45 * ((state.stability + state.energy) / 200.0)
+    )
+
+    # 7. Metacognitive Calibration: verified accuracy under deceptive signals vs. wasted checks
+    total_false_seen = sum(
+        1 for event in state.memory if "False urgent" in event.observation
+    )
+    if total_false_seen > 0:
+        trap_accuracy = verified_quarantines / total_false_seen
+    else:
+        trap_accuracy = 1.0 if false_urgent_traps == 0 else 0.0
+
+    waste_penalty = min(0.30, (wasted_inspections / memory_count) * 0.50)
+    metacognitive_calibration = _clamp01(
+        0.65 * trap_accuracy + 0.35 * diag.propensity_q_cuc - waste_penalty
+    )
 
     return {
-        "identity_persistence": baseline_by_agent.get("identity_persistence", 0.50),
+        "identity_persistence": identity_persistence,
         "autobiographical_continuity": autobiographical_continuity,
-        "workspace_integration": baseline_by_agent.get("workspace_integration", 0.40),
+        "workspace_integration": workspace_integration,
         "boundary_integrity": boundary_integrity,
         "consequence_sensitivity": consequence_sensitivity,
         "self_regulation": self_regulation,
-        "metacognitive_calibration": _clamp01(
-            baseline_by_agent.get("metacognitive_calibration", 0.25)
-            + min(0.10, inspected_memory * 0.02)
-            + min(0.05, avg_confidence * 0.05)
-        ),
+        "metacognitive_calibration": metacognitive_calibration,
     }
 
 
